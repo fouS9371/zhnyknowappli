@@ -1,0 +1,38 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+.venv/
+venv/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+dist/
+*.local
+
+# Runtime knowledge store (originals, sqlite, indexes, exports)
+data/
+var/
+*.sqlite
+*.sqlite3
+*.db
+
+# Seed corpus stays on disk. Academic PDFs are not versioned.
+docmaterrial/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
