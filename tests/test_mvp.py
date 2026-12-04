@@ -370,4 +370,4 @@ def test_application_shell(client: TestClient):
     response = client.get("/")
     if response.status_code == 503:
         pytest.skip("界面尚未构建")
-    assert "智慧农业文献库" in response.text
+    assert "文献材料库" in response.text

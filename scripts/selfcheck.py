@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> int:
-    print("智慧农业文献库 · 自检")
+    print("文献材料库 · 自检")
     return pytest.main(["-q", str(ROOT / "tests"), "--tb=short", "-s", "-p", "no:cacheprovider"])
 
 

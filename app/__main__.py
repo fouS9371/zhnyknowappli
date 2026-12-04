@@ -13,6 +13,7 @@ import webbrowser
 
 import uvicorn
 
+from app import PRODUCT
 from app.bootstrap import prepare_library
 from app.config import load_settings
 from app.main import create_app
@@ -53,7 +54,7 @@ def _keep_streams() -> None:
 
 def main() -> None:
     _keep_streams()
-    parser = argparse.ArgumentParser(description="启动智慧农业文献库")
+    parser = argparse.ArgumentParser(description=f"启动{PRODUCT}")
     parser.add_argument("--no-window", action="store_true", help="只启动服务，不打开窗口")
     args = parser.parse_args()
     settings = load_settings()
@@ -69,7 +70,7 @@ def main() -> None:
     thread.start()
     _wait_until_ready(port)
     url = f"http://127.0.0.1:{port}/"
-    log.info("智慧农业文献库已启动：%s", url)
+    log.info("%s已启动：%s", PRODUCT, url)
     if args.no_window:
         thread.join()
         return
@@ -77,7 +78,7 @@ def main() -> None:
         import webview
 
         webview.create_window(
-            "智慧农业文献库",
+            PRODUCT,
             url,
             width=1440,
             height=920,

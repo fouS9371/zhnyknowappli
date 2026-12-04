@@ -230,6 +230,14 @@ def migrate(settings: Settings) -> None:
                 """
             )
             conn.execute("PRAGMA user_version = 5")
+            version = 5
+        if version < 6:
+            conn.execute("ALTER TABLE documents ADD COLUMN understanding TEXT NOT NULL DEFAULT ''")
+            conn.execute("PRAGMA user_version = 6")
+            version = 6
+        if version < 7:
+            conn.execute("ALTER TABLE material_items ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+            conn.execute("PRAGMA user_version = 7")
     finally:
         conn.close()
 

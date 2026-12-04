@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 
+from app import PRODUCT
+
 _AND = re.compile(r"\s+and\s+", re.IGNORECASE)
 
 
@@ -67,7 +69,7 @@ def render_endnote_xml(documents: list[dict], snapshot_id: int | None) -> str:
             ET.SubElement(record, "electronic-resource-num").text = doi
         held = "题名、作者、年份、标签和 DOI" if doi else "题名、作者、年份和标签"
         missing = "没有期刊名和卷期" if doi else "没有期刊名、卷期和 DOI"
-        note = f"来自智慧农业文献库已发布版本 #{version}。此条目只含{held}，{missing}。"
+        note = f"来自{PRODUCT}已发布版本 #{version}。此条目只含{held}，{missing}。"
         original = (document.get("original_name") or "").strip()
         if original:
             note += f" 原文文件名：{original}。"

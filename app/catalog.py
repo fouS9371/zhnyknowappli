@@ -1,6 +1,7 @@
-"""从论文前几页整理题名、类别、材料和方向。
+"""从文档前几页整理题名、材料和关键词。
 
 文件名和页眉经常不可用。题名优先取正文，关键词优先取摘要后的 Keywords。
+类别和方向不按某一学科猜测，留给人填写。
 """
 
 from __future__ import annotations
@@ -26,23 +27,6 @@ _JUNK = re.compile(
 _AUTHOR_LINE = re.compile(r"@|university|department|institute|\b[A-Z]\.\s*[A-Z]\.")
 _PUBLISHED_LINE = re.compile(r"(?i)received|accepted|published|copyright|©")
 
-_SPECIES = (
-    ("猪只", ("swine", "pig", "pork", "piglet")),
-    ("牛", ("dairy", "cattle", "cow")),
-    ("家禽", ("poultry", "chicken", "broiler")),
-    ("食物系统", ("hunger", "food demand", "food security")),
-    ("畜牧", ("livestock", "animal", "farm")),
-)
-_DIRECTIONS = (
-    ("声音监测", ("vocal", "acoustic", "sound-based", "sound based", "pig sound")),
-    ("视觉监测", ("computer vision", "machine vision", "camera", "rgb-based", "rgb based")),
-    ("可穿戴", ("wearable", "collar")),
-    ("行为监测", ("activity", "behavior", "behaviour", "anomaly")),
-    ("排放", ("greenhouse", "emission")),
-    ("疫病健康", ("disease", "fever", "infectious", "illness", "diagnostic", "biosensor")),
-    ("方法", ("feature selection", "shap")),
-    ("精准畜牧", ("precision livestock", "internet of things", "iot")),
-)
 _REVIEW = ("systematic review", "meta-analysis", "meta analysis", "literature review", "review")
 
 
@@ -217,27 +201,16 @@ def _blob(*parts: str) -> str:
     return " " + " ".join(parts).lower() + " "
 
 
-def _hit(blob: str, words: tuple[str, ...]) -> bool:
-    return any(word in blob for word in words)
-
-
 def classify(text: str, title: str, filename: str, keywords: list[str]) -> tuple[str, str, str]:
-    del text
-    focused = _blob(title, filename, " ".join(keywords))
-    category = "综合"
-    for label, words in _SPECIES:
-        if _hit(focused, words):
-            category = label
-            break
+    del text, keywords
     heading = _blob(title, filename)
-    keyword_blob = _blob(" ".join(keywords))
-    direction = "综合"
-    for label, words in _DIRECTIONS:
-        if _hit(heading, words) or _hit(keyword_blob, words):
-            direction = label
-            break
-    kind = "综述" if any(word in heading for word in _REVIEW) or re.search(r"(?i)\breview\b", heading) else "论文"
-    return category, kind, direction
+    if any(word in heading for word in _REVIEW) or re.search(r"(?i)\breview\b", heading):
+        kind = "综述"
+    elif re.search(r"(?i)\breport\b|报告", heading):
+        kind = "报告"
+    else:
+        kind = "论文"
+    return "", kind, ""
 
 
 def guess_publication_year(text: str, now_year: int | None = None) -> str:

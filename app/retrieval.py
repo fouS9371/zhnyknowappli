@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app import embeddings
 from app.embeddings import cosine, embed
 
 _WORD = re.compile(r"[A-Za-z0-9]{2,}")
@@ -96,7 +97,12 @@ def search_chunks(
     cleaned = query.strip()
     if not cleaned or not chunks:
         return []
-    query_vector = embed(cleaned, model if model == "local-ngram" else "local-ngram")
+    names = {str(chunk.get("embed_model") or "") for chunk in chunks}
+    names.discard("")
+    chosen = next(iter(names)) if len(names) == 1 else model
+    if chosen not in embeddings.ALLOWED:
+        chosen = embeddings.MODEL
+    query_vector = embed(cleaned, chosen)
     ranked: list[dict[str, Any]] = []
     for chunk in chunks:
         keyword = _keyword_score(cleaned, chunk["text"])

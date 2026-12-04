@@ -14,6 +14,8 @@ type DocumentRow = {
   keywords?: string;
   origin?: string;
   doi?: string;
+  understanding?: UnderstandingItem[];
+  understanding_checked?: boolean;
   file_present?: boolean;
   collections?: string[];
   status: string;
@@ -23,7 +25,15 @@ type DocumentRow = {
   original_name: string;
   updated_at: string;
 };
+type UnderstandingItem = { kind: string; text: string; evidence: string; page: number };
 type Chunk = { id: number; page_start: number; page_end: number; text: string; is_reference: boolean };
+const UNDERSTANDING_LABELS: Record<string, string> = {
+  question: "研究问题",
+  method: "方法",
+  data: "数据",
+  result: "结果",
+  claim: "主张",
+};
 type Hit = {
   chunk_id: number;
   document_id: number;
@@ -44,7 +54,7 @@ type Version = {
   llm_enabled?: boolean;
 };
 type Snapshot = { id: number; note: string; created_at: string; document_count: number; chunk_count: number; current: boolean };
-type Job = { id: number; document_id: number | null; status: string; error: string };
+type Job = { id: number; type?: string; document_id: number | null; status: string; error: string };
 type View = "home" | "library" | "search" | "ask" | "materials" | "admin" | "settings";
 type Note = { id: number; body: string };
 type Pack = { id: number; title: string; purpose: string; items?: MaterialItem[] };
@@ -59,6 +69,7 @@ type MaterialItem = {
   in_current_version: boolean;
   title_changed: boolean;
   current_title: string;
+  note?: string;
 };
 
 function originLabel(value?: string) {
@@ -199,8 +210,8 @@ function AuthScreen({ mode, onDone }: { mode: "setup" | "login"; onDone: (user: 
       <section className="gate-story">
         <div>
           <Mark />
-          <h1>智慧农业<br />文献库</h1>
-          <p>把论文和报告收成可检索、可引用的知识。写材料时能回到原文的某一页，而不是只得到一段没有出处的话。</p>
+          <h1>文献<br />材料库</h1>
+          <p>把论文、报告和其他文档收成可检索、可引用的材料。写东西时能回到原文的某一页，而不是只得到一段没有出处的话。</p>
         </div>
         <div className="gate-note">本机应用 · 发布后的版本彼此独立</div>
       </section>
@@ -282,7 +293,7 @@ function Shell({ user, authRequired, onLogout }: { user: User; authRequired: boo
         <div className="brand">
           <Mark />
           <div>
-            <strong>文献客户端</strong>
+            <strong>文献材料库</strong>
             <small>{authRequired ? user.username : "本机窗口"}</small>
           </div>
         </div>
@@ -311,7 +322,7 @@ function Shell({ user, authRequired, onLogout }: { user: User; authRequired: boo
       <section className="main">
         <header className="top">
           <div>
-            <p className="kicker">智慧农业文献库</p>
+            <p className="kicker">文献材料库</p>
             <h1>{titles[view]}</h1>
           </div>
           <div className="top-actions">
@@ -379,10 +390,10 @@ function ClientHome({
     <div className="client-home">
       <section className="client-ask">
         <p className="kicker">本机客户端</p>
-        <h2>向这批论文提问</h2>
+        <h2>向已发布的材料提问</h2>
         <p className="lede">问题会在已发布文献里找依据，并带回原文页码。这不是自动写成的综述。</p>
         <form className="ask-form" onSubmit={(event) => { event.preventDefault(); if (question.trim()) onAsk(question.trim()); }}>
-          <textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="例如：猪只活动量下降和呼吸道症状有什么记载？" />
+          <textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="例如：这些材料如何描述方法和数据？" />
           <button className="primary" type="submit">提问</button>
         </form>
         <form className="searchbox" onSubmit={(event) => { event.preventDefault(); if (query.trim()) onSearch(query.trim()); }}>
@@ -671,6 +682,13 @@ function Reader({
                 <p className="quiet">{[originLabel(document.origin), document.authors, document.year, document.doi].filter(Boolean).join(" · ")}</p>
               </>
             )}
+            <Understanding
+              document={document}
+              canEdit={canEdit}
+              onPage={onPage}
+              onUpdated={setDocument}
+              onError={setError}
+            />
             <form className="ask-form" onSubmit={(event) => {
               event.preventDefault();
               api(`/api/documents/${documentId}/notes`, { method: "POST", body: JSON.stringify({ body: note }) })
@@ -688,7 +706,7 @@ function Reader({
                   .then((updated) => { setDocument(updated); setTopic(""); })
                   .catch((reason) => setError(messageOf(reason)));
               }}>
-                <input value={topic} onChange={(event) => setTopic(event.target.value)} placeholder="放入专题，例如 呼吸道" />
+                <input value={topic} onChange={(event) => setTopic(event.target.value)} placeholder="放入专题，例如 方法" />
                 <button className="ghost" type="submit">加入</button>
               </form>
             ) : null}
@@ -735,6 +753,79 @@ function Reader({
         </div>
       ) : null}
     </div>
+  );
+}
+
+function Understanding({
+  document, canEdit, onPage, onUpdated, onError,
+}: {
+  document: DocumentRow;
+  canEdit: boolean;
+  onPage: (page: number) => void;
+  onUpdated: (document: DocumentRow) => void;
+  onError: (message: string) => void;
+}) {
+  const [pending, setPending] = useState(false);
+  const [packId, setPackId] = useState<number | null>(null);
+  const [notice, setNotice] = useState("");
+  const items = document.understanding ?? [];
+  const note = document.understanding_checked
+    ? "正文里还对不上研究问题、方法、数据、结果或主张。"
+    : "还没有从正文抽出可核对内容。抽不到的项目会留空，不会补写。";
+
+  async function saveItem(item: UnderstandingItem) {
+    let target = packId;
+    if (!target) {
+      const packs = await api<Pack[]>("/api/packs");
+      target = packs[0]?.id ?? null;
+    }
+    if (!target) {
+      const created = await api<Pack>("/api/packs", { method: "POST", body: JSON.stringify({ title: "报告材料", purpose: "" }) });
+      target = created.id;
+    }
+    setPackId(target);
+    await api(`/api/packs/${target}/items`, {
+      method: "POST",
+      body: JSON.stringify({
+        document_id: document.id,
+        kind: item.kind,
+        section: UNDERSTANDING_LABELS[item.kind] || "摘录",
+      }),
+    });
+    setNotice("已放入材料包。以后重新解析这篇文献，这条仍保持现在的文字。");
+  }
+
+  return (
+    <section className="understanding">
+      <p className="kicker">内容理解</p>
+      {notice ? <p className="quiet">{notice}</p> : null}
+      {items.length === 0 ? <p className="quiet">{note}</p> : null}
+      {items.map((item) => (
+        <article key={item.kind}>
+          <b>{UNDERSTANDING_LABELS[item.kind] || item.kind}</b>
+          <p>{item.text}</p>
+          <button type="button" onClick={() => onPage(item.page)}>第 {item.page} 页</button>
+          <small>{item.evidence}</small>
+          <button className="ghost" type="button" onClick={() => saveItem(item).catch((reason) => onError(messageOf(reason)))}>放入材料包</button>
+        </article>
+      ))}
+      {canEdit ? (
+        <button
+          className="ghost"
+          type="button"
+          disabled={pending}
+          onClick={() => {
+            setPending(true);
+            api<DocumentRow>(`/api/documents/${document.id}/understand`, { method: "POST" })
+              .then(onUpdated)
+              .catch((reason) => onError(messageOf(reason)))
+              .finally(() => setPending(false));
+          }}
+        >
+          {pending ? "正在对照正文" : "从正文抽出"}
+        </button>
+      ) : null}
+    </section>
   );
 }
 
@@ -865,13 +956,29 @@ function Materials() {
             }}>生成报告草稿</button>
           </p>
           {draft ? <pre>{draft}</pre> : null}
-          {current.items.length === 0 ? <p className="quiet">还没有片段。可以在检索结果里放入。</p> : null}
+          {current.items.length === 0 ? <p className="quiet">还没有片段。可以在检索、问答或文献的内容理解里放入。</p> : null}
           {current.items.map((item) => (
             <div key={item.id} className="hit">
+              <p className="kicker">{item.section || "摘录"}</p>
               <strong>{item.title}</strong>
               <div className="meta">{[item.authors, item.year].filter(Boolean).join(" · ")} · 第 {item.page_start} 页{item.in_current_version ? "" : " · 不在当前版本"}</div>
               <p>{item.excerpt}</p>
               {item.title_changed ? <p className="quiet">当前题名已改为：{item.current_title}</p> : null}
+              <form key={`${item.id}-${item.section}-${item.note || ""}`} className="pack-edit" onSubmit={(event) => {
+                event.preventDefault();
+                const form = new FormData(event.currentTarget);
+                api<Pack>(`/api/packs/${current.id}/items/${item.id}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({
+                    section: String(form.get("section") || ""),
+                    note: String(form.get("note") || ""),
+                  }),
+                }).then(setCurrent).catch((reason) => setError(messageOf(reason)));
+              }}>
+                <label><span>章节</span><input name="section" defaultValue={item.section} /></label>
+                <label><span>笔记</span><textarea name="note" defaultValue={item.note || ""} placeholder="只写给自己看，不会当成文献原文" /></label>
+                <button className="ghost" type="submit">记下</button>
+              </form>
             </div>
           ))}
         </article>
@@ -897,8 +1004,8 @@ type AnswerPayload = {
 type ChatTurn = { id: number; question: string; answer?: AnswerPayload; error?: string };
 
 const CHAT_SUGGESTIONS = [
-  "猪只活动量下降和呼吸道症状有什么记载？",
-  "奶牛反刍和可穿戴项圈有什么记载？",
+  "这些材料如何描述方法和数据？",
+  "有哪些结论能回到原文的某一页？",
 ];
 const QUESTION_LIMIT = 2000;
 
@@ -1034,7 +1141,7 @@ function Ask({ initialQuestion = "", onOpen }: { initialQuestion?: string; onOpe
                       </div>
                     ) : null}
                     {!turn.answer && !turn.error ? <p className="chat-wait" role="status"><i /><i /><i />正在检索文献</p> : null}
-                    {turn.answer ? <AssistantMessage answer={turn.answer} onOpen={onOpen} /> : null}
+                    {turn.answer ? <AssistantMessage answer={turn.answer} onOpen={onOpen} onError={setError} /> : null}
                   </div>
                 </div>
               </article>
@@ -1066,10 +1173,46 @@ function Ask({ initialQuestion = "", onOpen }: { initialQuestion?: string; onOpe
   );
 }
 
-function AssistantMessage({ answer, onOpen }: { answer: AnswerPayload; onOpen: (id: number, page?: number) => void }) {
+function AssistantMessage({
+  answer, onOpen, onError,
+}: {
+  answer: AnswerPayload;
+  onOpen: (id: number, page?: number) => void;
+  onError: (message: string) => void;
+}) {
   const findings = answer.findings ?? [];
   const searches = answer.searches ?? [];
+  const [packId, setPackId] = useState<number | null>(null);
+  const [saved, setSaved] = useState<number[]>([]);
   const label = answer.insufficient ? "依据不足" : answer.mode === "agent" ? "挖出的知识点" : "原文摘录";
+
+  async function saveChunk(chunkId: number, quote = "") {
+    let target = packId;
+    if (!target) {
+      const packs = await api<Pack[]>("/api/packs");
+      target = packs[0]?.id ?? null;
+    }
+    if (!target) {
+      const created = await api<Pack>("/api/packs", { method: "POST", body: JSON.stringify({ title: "报告材料", purpose: "" }) });
+      target = created.id;
+    }
+    setPackId(target);
+    await api(`/api/packs/${target}/items`, {
+      method: "POST",
+      body: JSON.stringify({ chunk_id: chunkId, section: "问答", quote }),
+    });
+    setSaved((current) => current.includes(chunkId) ? current : [...current, chunkId]);
+  }
+
+  function saveButton(chunkId: number, quote = "") {
+    const done = saved.includes(chunkId);
+    return (
+      <button className="ghost" type="button" disabled={done} onClick={() => saveChunk(chunkId, quote).catch((reason) => onError(messageOf(reason)))}>
+        {done ? "已放入" : "放入材料包"}
+      </button>
+    );
+  }
+
   return (
     <div className="assistant-card">
       <p className={`chat-status${answer.insufficient ? " is-weak" : ""}`}>{label}</p>
@@ -1099,9 +1242,12 @@ function AssistantMessage({ answer, onOpen }: { answer: AnswerPayload; onOpen: (
               <p>{finding.claim}</p>
               <div className="finding-sources">
                 {finding.sources.map((source) => (
-                  <button key={source.chunk_id} type="button" onClick={() => onOpen(source.document_id, source.page_start)}>
-                    {source.title} · 第 {source.page_start} 页
-                  </button>
+                  <div key={source.chunk_id} className="source-row">
+                    <button type="button" onClick={() => onOpen(source.document_id, source.page_start)}>
+                      {source.title} · 第 {source.page_start} 页
+                    </button>
+                    {saveButton(source.chunk_id)}
+                  </div>
                 ))}
               </div>
             </li>
@@ -1117,6 +1263,7 @@ function AssistantMessage({ answer, onOpen }: { answer: AnswerPayload; onOpen: (
               <button type="button" onClick={() => onOpen(hit.document_id, hit.page_start)}>{hit.title}</button>
               <small>第 {hit.page_start} 页</small>
               <p>{hit.excerpt}</p>
+              {saveButton(hit.chunk_id, hit.excerpt)}
             </article>
           ))}
         </div>
@@ -1229,11 +1376,23 @@ function Admin({ authRequired, onChanged }: { authRequired: boolean; onChanged: 
   }
 
   useEffect(() => { load(); }, []);
+  useEffect(() => {
+    const busy = jobs.some((job) => job.type === "reembed" && (job.status === "pending" || job.status === "running"));
+    if (!busy) return;
+    const timer = window.setInterval(load, 3000);
+    return () => window.clearInterval(timer);
+  }, [jobs]);
 
   async function publish() {
     const version = await api<Version>("/api/version");
     await api("/api/publish", { method: "POST", body: JSON.stringify({ base_snapshot_id: version.snapshot_id, note }) });
     setNote("");
+    onChanged();
+    load();
+  }
+
+  async function rebuild() {
+    await api("/api/embeddings/rebuild", { method: "POST", body: JSON.stringify({ model: "BAAI/bge-m3" }) });
     onChanged();
     load();
   }
@@ -1261,8 +1420,9 @@ function Admin({ authRequired, onChanged }: { authRequired: boolean; onChanged: 
       <section className="card">
         <h3>发布</h3>
         <p className="quiet">发布生成一个新的文献版本。已经打开的检索和问答仍使用它们开始时的版本。</p>
-        <label><span>备注</span><input value={note} onChange={(event) => setNote(event.target.value)} placeholder="例如：加入三篇呼吸道监测论文" /></label>
+        <label><span>备注</span><input value={note} onChange={(event) => setNote(event.target.value)} placeholder="例如：加入三篇新文献" /></label>
         <button className="primary" onClick={() => publish().catch((reason) => setError(messageOf(reason)))}>发布</button>
+        <button className="ghost" onClick={() => rebuild().catch((reason) => setError(messageOf(reason)))}>换用 bge-m3 并发布</button>
         <div>
           {snapshots.map((item) => (
             <div className="snap" key={item.id}>
@@ -1299,7 +1459,7 @@ function Admin({ authRequired, onChanged }: { authRequired: boolean; onChanged: 
         <h3>最近任务</h3>
         {jobs.length === 0 ? <p className="quiet">还没有解析任务。</p> : jobs.slice(0, 8).map((job) => (
           <div className="snap" key={job.id}>
-            <span>#{job.id} · 文献 {job.document_id} · {job.status}</span>
+            <span>#{job.id} · {job.type === "reembed" ? "嵌入重建" : `文献 ${job.document_id}`} · {job.status}</span>
             <span className="quiet">{job.error}</span>
           </div>
         ))}

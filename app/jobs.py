@@ -5,7 +5,7 @@ import threading
 
 from app.config import Settings
 from app.db import connect, transaction
-from app.service import finish_parse, now
+from app.service import finish_parse, finish_reembed, now
 
 log = logging.getLogger("zhny")
 
@@ -50,6 +50,9 @@ def run_once(settings: Settings) -> bool:
                 (moment, row["document_id"]),
             )
         job = dict(row)
+    if job["type"] == "reembed":
+        finish_reembed(settings, job)
+        return True
     if job["type"] != "parse":
         log.error("unknown job %s", job["id"])
         with transaction(settings) as conn:

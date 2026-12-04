@@ -10,10 +10,10 @@ from pathlib import Path
 
 from app.config import Settings
 from app.doi import fetch_open_pdf, normalize_doi
-from app.preferences import contact_email
+from app.preferences import contact_email, embedding_choice, save_embedding_model
 from app.db import connect, transaction
 from app.catalog import profile_from_pages
-from app.embeddings import MODEL, embed
+from app import embeddings
 from app.endnote import render_endnote_xml
 from app.errors import AppError, conflict, forbidden, invalid, not_found, unauthorized
 from app.glossary import expand_query
@@ -70,6 +70,8 @@ def public_document(row, settings: Settings | None = None) -> dict:
         "keywords": row["keywords"] if "keywords" in row.keys() else "",
         "origin": row["origin"] if "origin" in row.keys() else "",
         "doi": row["doi"] if "doi" in row.keys() else "",
+        "understanding": _public_understanding(row),
+        "understanding_checked": bool(row["understanding"]) if "understanding" in row.keys() else False,
         "file_present": _file_present(settings, sha256) if settings is not None else True,
         "status": row["status"],
         "quality": row["quality"],
@@ -81,6 +83,31 @@ def public_document(row, settings: Settings | None = None) -> dict:
         "updated_at": row["updated_at"],
         "collections": [],
     }
+
+
+def _public_understanding(row) -> list[dict]:
+    if "understanding" not in row.keys() or not row["understanding"]:
+        return []
+    try:
+        data = json.loads(row["understanding"])
+    except json.JSONDecodeError:
+        return []
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    cleaned = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("kind") not in {"question", "method", "data", "result", "claim"}:
+            continue
+        cleaned.append(
+            {
+                "kind": item["kind"],
+                "text": str(item.get("text") or ""),
+                "evidence": str(item.get("evidence") or ""),
+                "page": int(item.get("page") or 1),
+            }
+        )
+    return cleaned
 
 
 def ensure_local_owner(settings: Settings) -> dict:
@@ -594,7 +621,7 @@ def current_version(settings: Settings) -> dict:
         pointer = conn.execute("SELECT snapshot_id FROM version_pointer WHERE id = 1").fetchone()
         snapshot_id = pointer["snapshot_id"] if pointer else None
         if snapshot_id is None:
-            return {"snapshot_id": None, "published_at": None, "note": "", "embedding_model": settings.embedding_model}
+            return {"snapshot_id": None, "published_at": None, "note": "", "embedding_model": embedding_choice(settings)}
         snap = conn.execute("SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
     finally:
         conn.close()
@@ -604,7 +631,7 @@ def current_version(settings: Settings) -> dict:
         "note": snap["note"],
         "document_count": snap["document_count"],
         "chunk_count": snap["chunk_count"],
-        "embedding_model": settings.embedding_model,
+        "embedding_model": embedding_choice(settings),
     }
 
 
@@ -633,17 +660,19 @@ def refresh_catalog(settings: Settings) -> int:
         title = row["title"] if row["title_locked"] else profile.title
         keywords = profile.keyword_text
         doi = row["doi"] if row["doi_locked"] else (profile.doi or row["doi"])
+        category = profile.category or (row["category"] or "")
+        direction = profile.direction or (row["direction"] or "")
         if (
             title == row["title"]
             and year == row["year"]
-            and row["category"] == profile.category
+            and row["category"] == category
             and row["kind"] == profile.kind
-            and row["direction"] == profile.direction
+            and row["direction"] == direction
             and row["keywords"] == keywords
             and row["doi"] == doi
         ):
             continue
-        updates.append((title, year, profile.category, profile.kind, profile.direction, keywords, doi, now(), row["id"]))
+        updates.append((title, year, category, profile.kind, direction, keywords, doi, now(), row["id"]))
     if not updates:
         return 0
     with transaction(settings) as conn:
@@ -775,6 +804,148 @@ def publish(settings: Settings, actor: dict, base_snapshot_id: int | None, note:
         }
 
 
+def queue_reembed(settings: Settings, actor: dict, model: str) -> dict:
+    if actor["role"] != "admin":
+        raise forbidden()
+    if model not in embeddings.ALLOWED:
+        raise invalid("这个嵌入模型还不能使用")
+    try:
+        embeddings.embed_texts(["document"], model)
+    except (ValueError, RuntimeError):
+        raise AppError("model_unavailable", "嵌入模型还不可用", 503)
+    save_embedding_model(settings, model)
+    moment = now()
+    with transaction(settings) as conn:
+        running = conn.execute(
+            "SELECT id FROM jobs WHERE type = 'reembed' AND status IN ('pending', 'running')"
+        ).fetchone()
+        if running is not None:
+            raise conflict("嵌入重建已经在进行")
+        cur = conn.execute(
+            """
+            INSERT INTO jobs (type, document_id, status, error, created_by, created_at, updated_at)
+            VALUES ('reembed', NULL, 'pending', '', ?, ?, ?)
+            """,
+            (actor["id"], moment, moment),
+        )
+        return {"job_id": cur.lastrowid, "model": model, "status": "pending"}
+
+
+def finish_reembed(settings: Settings, job: dict) -> None:
+    model = embedding_choice(settings)
+    conn = connect(settings)
+    try:
+        pointer = conn.execute("SELECT snapshot_id FROM version_pointer WHERE id = 1").fetchone()
+        snapshot_id = pointer["snapshot_id"] if pointer else None
+        rows = []
+        if snapshot_id is not None:
+            rows = [
+                dict(row)
+                for row in conn.execute(
+                    f"""
+                    SELECT chunks.id, chunks.document_id, chunks.ordinal, chunks.page_start,
+                           chunks.page_end, chunks.section, chunks.text, chunks.is_reference,
+                           chunks.text_hash, chunks.embed_model
+                    FROM chunks
+                    JOIN documents ON documents.id = chunks.document_id
+                    WHERE chunks.active = 1
+                      AND documents.status IN ({",".join("?" for _ in READY_STATUSES)})
+                    ORDER BY chunks.id
+                    """,
+                    tuple(READY_STATUSES),
+                ).fetchall()
+            ]
+    finally:
+        conn.close()
+    if snapshot_id is None:
+        _fail_job(settings, job["id"], None, "还没有已发布的文献，请先发布")
+        return
+    if not rows:
+        _fail_job(settings, job["id"], None, "当前没有可以重建的正文片段")
+        return
+    if all(row["embed_model"] == model for row in rows):
+        with transaction(settings) as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'success', error = ?, updated_at = ? WHERE id = ?",
+                ("当前版本已经使用这个嵌入模型", now(), job["id"]),
+            )
+        return
+    try:
+        vectors = embeddings.embed_texts([row["text"] for row in rows], model)
+    except (ValueError, RuntimeError):
+        _fail_job(settings, job["id"], None, "嵌入模型还不可用，已发布的文献没有改动")
+        return
+    except Exception:
+        log.exception("reembed job %s", job["id"])
+        _fail_job(settings, job["id"], None, "嵌入重建没有完成，已发布的文献没有改动")
+        return
+    moment = now()
+    note = f"换用 {model}"
+    try:
+        with transaction(settings) as conn:
+            current = _pointer(conn)
+            if current != snapshot_id:
+                raise conflict("文献版本已经变了")
+            fresh: list[int] = []
+            for row, vector in zip(rows, vectors):
+                cur = conn.execute(
+                    """
+                    INSERT INTO chunks (
+                        document_id, ordinal, page_start, page_end, section, text,
+                        is_reference, active, text_hash, embedding, embed_model, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["document_id"],
+                        row["ordinal"],
+                        row["page_start"],
+                        row["page_end"],
+                        row["section"],
+                        row["text"],
+                        row["is_reference"],
+                        row["text_hash"],
+                        vector,
+                        model,
+                        moment,
+                    ),
+                )
+                fresh.append(int(cur.lastrowid))
+                conn.execute("UPDATE chunks SET active = 0 WHERE id = ?", (row["id"],))
+            document_ids = sorted({row["document_id"] for row in rows})
+            cur = conn.execute(
+                """
+                INSERT INTO snapshots (parent_id, note, chunk_count, document_count, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (current, note, len(fresh), len(document_ids), job["created_by"], moment),
+            )
+            new_id = int(cur.lastrowid)
+            conn.executemany(
+                "INSERT INTO snapshot_chunks (snapshot_id, chunk_id) VALUES (?, ?)",
+                [(new_id, chunk_id) for chunk_id in fresh],
+            )
+            updated = conn.execute(
+                "UPDATE version_pointer SET snapshot_id = ? WHERE id = 1 AND snapshot_id = ?",
+                (new_id, current),
+            )
+            if updated.rowcount != 1:
+                raise conflict("文献版本已经变了")
+            conn.execute(
+                f"""
+                UPDATE documents SET status = 'published', updated_at = ?
+                WHERE id IN ({",".join("?" for _ in document_ids)})
+                """,
+                (moment, *document_ids),
+            )
+            conn.execute(
+                "UPDATE jobs SET status = 'success', error = ?, updated_at = ? WHERE id = ?",
+                (note, moment, job["id"]),
+            )
+    except Exception:
+        log.exception("save reembed job %s", job["id"])
+        _fail_job(settings, job["id"], None, "嵌入重建没有保存，已发布的文献没有改动")
+
+
 def rollback(settings: Settings, actor: dict, snapshot_id: int, base_snapshot_id: int | None) -> dict:
     if actor["role"] != "admin":
         raise forbidden()
@@ -807,7 +978,7 @@ def _snapshot_chunks(conn, snapshot_id: int | None) -> list[dict]:
         """
         SELECT chunks.id, chunks.document_id, chunks.page_start, chunks.page_end,
                chunks.section, chunks.text, chunks.is_reference, chunks.embedding,
-               documents.title, documents.authors, documents.year
+               chunks.embed_model, documents.title, documents.authors, documents.year
         FROM snapshot_chunks
         JOIN chunks ON chunks.id = snapshot_chunks.chunk_id
         JOIN documents ON documents.id = chunks.document_id
@@ -868,7 +1039,7 @@ def query_search_session(
         expanded,
         include_references=include_references,
         limit=limit,
-        model=settings.embedding_model,
+        model=embedding_choice(settings),
     )
     return {
         "snapshot_id": session["snapshot_id"],
@@ -973,7 +1144,7 @@ def ask_question(settings: Settings, actor: dict, session_id: str, question: str
                 payload["mode"] = "agent"
         else:
             expanded, terms = expand_query(question)
-            hits = search_chunks(chunks, expanded, limit=8, model=settings.embedding_model)
+            hits = search_chunks(chunks, expanded, limit=8, model=embedding_choice(settings))
             payload = _answer_from_hits(settings, question, hits, chunks, terms)
         payload["expanded_terms"] = terms
         if terms and "已将中文问题对应为文献用语" not in payload["answer"]:
@@ -1024,6 +1195,43 @@ def ask_question(settings: Settings, actor: dict, session_id: str, question: str
     return payload
 
 
+def extract_understanding(settings: Settings, actor: dict, document_id: int) -> dict:
+    """抽出可核对内容并记在文献上。失败时保留上一次的结果，不改片段。"""
+    from app.understand import accept_understanding, select_passages, understand_prompt
+
+    _require_editor(actor)
+    if not configured(settings):
+        raise AppError("model_unavailable", "还没有配齐生成模型，不能补写文献内容", 503)
+    conn = connect(settings)
+    try:
+        row = _load_document(conn, document_id)
+        chunks = conn.execute(
+            "SELECT * FROM chunks WHERE document_id = ? AND active = 1 ORDER BY ordinal",
+            (row["id"],),
+        ).fetchall()
+    finally:
+        conn.close()
+    passages = select_passages([dict(chunk) for chunk in chunks])
+    if not passages:
+        raise invalid("这篇文献还没有可核对的正文")
+    try:
+        raw = llm.complete(settings, understand_prompt(passages))
+        items = accept_understanding(raw, passages)
+    except Exception:
+        log.warning("understanding failed for document %s", document_id)
+        raise AppError("task_failed", "模型没有完成内容整理", 502)
+    moment = now()
+    with transaction(settings) as conn:
+        current = conn.execute("SELECT id FROM documents WHERE id = ?", (document_id,)).fetchone()
+        if current is None:
+            raise not_found()
+        conn.execute(
+            "UPDATE documents SET understanding = ?, updated_at = ? WHERE id = ?",
+            (json.dumps({"items": items}, ensure_ascii=False), moment, document_id),
+        )
+    return get_document(settings, actor, document_id)
+
+
 def finish_parse(settings: Settings, job: dict) -> None:
     conn = connect(settings)
     try:
@@ -1033,10 +1241,7 @@ def finish_parse(settings: Settings, job: dict) -> None:
     if document is None:
         _fail_job(settings, job["id"], None, "文献不存在")
         return
-    if settings.embedding_model != MODEL:
-        log.error("embedding model unavailable: %s", settings.embedding_model)
-        _fail_job(settings, job["id"], document["id"], "当前配置的嵌入模型还不可用，这篇文献没有进入待发布")
-        return
+    model = embedding_choice(settings)
     path = _original_path(settings, document["sha256"])
     if not path.is_file():
         _fail_job(settings, job["id"], document["id"], "原文暂时不可用")
@@ -1044,9 +1249,13 @@ def finish_parse(settings: Settings, job: dict) -> None:
     try:
         drafts, title, year, char_count = prepare(path)
         profile = profile_from_pages(extract_pages(path), document["original_name"])
-        vectors = [embed(draft.text, MODEL) for draft in drafts]
+        vectors = embeddings.embed_texts([draft.text for draft in drafts], model)
     except IngestError as exc:
         _fail_job(settings, job["id"], document["id"], exc.message)
+        return
+    except (ValueError, RuntimeError):
+        log.exception("embedding model unavailable: %s", model)
+        _fail_job(settings, job["id"], document["id"], "当前配置的嵌入模型还不可用，这篇文献没有进入待发布")
         return
     except Exception:
         log.exception("parse document %s", document["id"])
@@ -1079,7 +1288,7 @@ def finish_parse(settings: Settings, job: dict) -> None:
                         1 if draft.is_reference else 0,
                         draft.text_hash,
                         vector,
-                        MODEL,
+                        model,
                         moment,
                     ),
                 )
@@ -1091,7 +1300,7 @@ def finish_parse(settings: Settings, job: dict) -> None:
                 """
                 UPDATE documents
                 SET status = ?, title = ?, year = ?, category = ?, kind = ?, direction = ?, keywords = ?,
-                    doi = ?, quality = 'ok', error = '', char_count = ?, updated_at = ?
+                    doi = ?, understanding = '', quality = 'ok', error = '', char_count = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1312,6 +1521,7 @@ def _items_for_pack(conn, pack_id: int) -> list[dict]:
                 "in_current_version": in_current,
                 "title_changed": bool(current_title and current_title != row["title"]),
                 "current_title": current_title if current_title != row["title"] else "",
+                "note": row["note"] if "note" in row.keys() else "",
             }
         )
     return items
@@ -1326,7 +1536,20 @@ def get_pack(settings: Settings, actor: dict, pack_id: int) -> dict:
         conn.close()
 
 
-def add_pack_item(settings: Settings, actor: dict, pack_id: int, chunk_id: int, section: str) -> dict:
+def add_pack_item(
+    settings: Settings,
+    actor: dict,
+    pack_id: int,
+    chunk_id: int | None,
+    section: str,
+    document_id: int | None = None,
+    kind: str | None = None,
+    quote: str | None = None,
+) -> dict:
+    if document_id and kind:
+        return _add_understanding_item(settings, actor, pack_id, document_id, kind, section)
+    if not chunk_id:
+        raise invalid("请选择一条摘录或一条已抽出的内容")
     section = (section or "摘录").strip()[:80] or "摘录"
     with transaction(settings) as conn:
         _owned_pack(conn, actor, pack_id)
@@ -1354,9 +1577,7 @@ def add_pack_item(settings: Settings, actor: dict, pack_id: int, chunk_id: int, 
         ).fetchone()
         if hosted is None:
             raise not_found()
-        excerpt = re.sub(r"\s+", " ", chunk["text"]).strip()
-        if len(excerpt) > 500:
-            excerpt = excerpt[:499] + "…"
+        excerpt = _kept_excerpt(chunk["text"], quote)
         moment = now()
         conn.execute(
             """
@@ -1384,6 +1605,120 @@ def add_pack_item(settings: Settings, actor: dict, pack_id: int, chunk_id: int, 
     return get_pack(settings, actor, pack_id)
 
 
+def _add_understanding_item(
+    settings: Settings,
+    actor: dict,
+    pack_id: int,
+    document_id: int,
+    kind: str,
+    section: str,
+) -> dict:
+    from app.understand import LABELS
+
+    if kind not in LABELS:
+        raise invalid("这条内容不能放进材料包")
+    section = (section or "").strip()[:80] or LABELS[kind]
+    with transaction(settings) as conn:
+        _owned_pack(conn, actor, pack_id)
+        document = _load_document(conn, document_id)
+        if actor["role"] == "reader" and not _reader_may_read(conn, document_id):
+            raise not_found()
+        hosted = conn.execute(
+            """
+            SELECT snapshot_chunks.snapshot_id
+            FROM chunks
+            JOIN snapshot_chunks ON snapshot_chunks.chunk_id = chunks.id
+            WHERE chunks.document_id = ?
+            ORDER BY snapshot_chunks.snapshot_id DESC
+            LIMIT 1
+            """,
+            (document_id,),
+        ).fetchone()
+        if hosted is None:
+            raise not_found()
+        items = _public_understanding(document)
+        chosen = next((item for item in items if item["kind"] == kind), None)
+        if chosen is None:
+            raise invalid("这条内容还没有抽出，不能放进材料包")
+        excerpt = f"{chosen['text']}\n原文：{chosen['evidence']}"
+        moment = now()
+        conn.execute(
+            """
+            INSERT INTO material_items (
+                pack_id, section, excerpt, page_start, page_end, title, authors, year,
+                chunk_id, snapshot_id, document_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+            """,
+            (
+                pack_id,
+                section,
+                excerpt,
+                chosen["page"],
+                chosen["page"],
+                document["title"],
+                document["authors"],
+                document["year"],
+                hosted["snapshot_id"],
+                document_id,
+                moment,
+            ),
+        )
+        conn.execute("UPDATE material_packs SET updated_at = ? WHERE id = ?", (moment, pack_id))
+    return get_pack(settings, actor, pack_id)
+
+
+_LINKISH = re.compile(r"^(https?://|doi[\.:]|10\.\d{4,}/)", re.IGNORECASE)
+
+
+def _kept_excerpt(text: str, quote: str | None) -> str:
+    """只保留片段里真有的文字。对不上的引文丢掉，也不把开头的链接当成摘录。"""
+    from app.llm import _evidence_supports
+
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    candidate = re.sub(r"\s+", " ", quote or "").strip().strip("… ")
+    if len(candidate) >= 12 and _evidence_supports(candidate, cleaned):
+        excerpt = candidate
+    else:
+        excerpt = _without_leading_links(cleaned)
+    if len(excerpt) > 500:
+        excerpt = excerpt[:499] + "…"
+    return excerpt
+
+
+def _without_leading_links(text: str) -> str:
+    parts = text.split()
+    index = 0
+    while index < len(parts) and (_LINKISH.search(parts[index]) or parts[index] in {"|", "·"} or parts[index].isdigit()):
+        index += 1
+    remainder = " ".join(parts[index:]).lstrip(" |")
+    return remainder or text
+
+
+def update_pack_item(settings: Settings, actor: dict, pack_id: int, item_id: int, fields: dict) -> dict:
+    """只改章节和笔记。摘录保持放入时的原文。"""
+    with transaction(settings) as conn:
+        _owned_pack(conn, actor, pack_id)
+        item = conn.execute(
+            "SELECT * FROM material_items WHERE id = ? AND pack_id = ?",
+            (item_id, pack_id),
+        ).fetchone()
+        if item is None:
+            raise not_found()
+        section = fields["section"] if "section" in fields else item["section"]
+        note = fields["note"] if "note" in fields else (item["note"] if "note" in item.keys() else "")
+        section = str(section or "").strip()[:80]
+        if not section:
+            raise invalid("章节不能为空")
+        note = str(note or "").strip()[:500]
+        moment = now()
+        conn.execute(
+            "UPDATE material_items SET section = ?, note = ? WHERE id = ?",
+            (section, note, item_id),
+        )
+        conn.execute("UPDATE material_packs SET updated_at = ? WHERE id = ?", (moment, pack_id))
+    return get_pack(settings, actor, pack_id)
+
+
 def export_pack(settings: Settings, actor: dict, pack_id: int) -> str:
     pack = get_pack(settings, actor, pack_id)
     lines = [f"# {pack['title']}", ""]
@@ -1394,6 +1729,9 @@ def export_pack(settings: Settings, actor: dict, pack_id: int) -> str:
         lines.append("")
         lines.append(f"> {item['excerpt']}")
         lines.append("")
+        if item.get("note"):
+            lines.append(f"笔记：{item['note']}")
+            lines.append("")
         citation = " ".join(
             part
             for part in [
@@ -1418,13 +1756,13 @@ def render_report(settings: Settings, actor: dict, pack_id: int) -> str:
     lines = [
         f"# {pack['title']}",
         "",
-        "这份报告草稿只整理材料包里已经收集的原文摘录，不补充摘录之外的内容。",
+        "这份报告草稿只整理材料包里已经收集的摘录和已放入的内容，不补充之外的句子。",
         "",
     ]
     if pack["purpose"]:
         lines.extend([pack["purpose"], ""])
     if not pack["items"]:
-        lines.append("还没有摘录。先在检索结果里把片段放进这个材料包。")
+        lines.append("还没有摘录。先在检索结果或文献的内容理解里放入。")
         lines.append("")
         return "\n".join(lines)
     grouped: dict[str, list[dict]] = {}
@@ -1442,6 +1780,9 @@ def render_report(settings: Settings, actor: dict, pack_id: int) -> str:
         for item in grouped[section]:
             lines.append(item["excerpt"])
             lines.append("")
+            if item.get("note"):
+                lines.append(f"笔记：{item['note']}")
+                lines.append("")
             source = " ".join(
                 part
                 for part in [

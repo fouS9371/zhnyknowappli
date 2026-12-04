@@ -5,7 +5,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.errors import AppError
-from app.preferences import llm_target, read_preferences, save_preferences
+from app.preferences import embedding_choice, llm_target, read_preferences, save_preferences
 from app.service import (
     ask_question,
     create_user,
@@ -23,14 +23,17 @@ from app.service import (
     open_qa_session,
     open_search_session,
     publish,
+    queue_reembed,
     query_search_session,
     retry_document,
     rollback,
     set_user_disabled,
     setup_admin,
     setup_status,
+    extract_understanding,
     fetch_document_original,
     update_document,
+    update_pack_item,
     upload_pdf,
     user_from_token,
     withdraw_document,
@@ -103,6 +106,10 @@ class PublishBody(BaseModel):
     note: str = ""
 
 
+class ReembedBody(BaseModel):
+    model: str = "BAAI/bge-m3"
+
+
 class RollbackBody(BaseModel):
     snapshot_id: int
     base_snapshot_id: int | None = None
@@ -128,8 +135,16 @@ class PackBody(BaseModel):
 
 
 class PackItemBody(BaseModel):
-    chunk_id: int
+    chunk_id: int | None = None
+    document_id: int | None = None
+    kind: str | None = None
     section: str = "摘录"
+    quote: str = ""
+
+
+class PackItemPatch(BaseModel):
+    section: str | None = None
+    note: str | None = None
 
 
 class CollectionBody(BaseModel):
@@ -158,7 +173,7 @@ def meta(request: Request) -> dict:
     settings = settings_of(request)
     version = current_version(settings)
     return {
-        "embedding_model": settings.embedding_model,
+        "embedding_model": embedding_choice(settings),
         "llm_enabled": llm_target(settings) is not None,
         "auth_required": settings.auth_required,
         "snapshot_id": version["snapshot_id"],
@@ -284,6 +299,14 @@ def post_original(document_id: int, request: Request, actor: dict = Depends(curr
         return _json_error(exc)
 
 
+@router.post("/documents/{document_id}/understand")
+def post_understand(document_id: int, request: Request, actor: dict = Depends(current_actor)):
+    try:
+        return extract_understanding(settings_of(request), actor, document_id)
+    except AppError as exc:
+        return _json_error(exc)
+
+
 @router.get("/settings")
 def get_settings(request: Request, actor: dict = Depends(current_actor)):
     try:
@@ -353,6 +376,14 @@ def get_snapshots(request: Request, actor: dict = Depends(current_actor)):
 def post_publish(body: PublishBody, request: Request, actor: dict = Depends(current_actor)):
     try:
         return publish(settings_of(request), actor, body.base_snapshot_id, body.note)
+    except AppError as exc:
+        return _json_error(exc)
+
+
+@router.post("/embeddings/rebuild")
+def post_rebuild(body: ReembedBody, request: Request, actor: dict = Depends(current_actor)):
+    try:
+        return queue_reembed(settings_of(request), actor, body.model)
     except AppError as exc:
         return _json_error(exc)
 
@@ -453,7 +484,36 @@ def one_pack(pack_id: int, request: Request, actor: dict = Depends(current_actor
 @router.post("/packs/{pack_id}/items")
 def post_pack_item(pack_id: int, body: PackItemBody, request: Request, actor: dict = Depends(current_actor)):
     try:
-        return add_pack_item(settings_of(request), actor, pack_id, body.chunk_id, body.section)
+        return add_pack_item(
+            settings_of(request),
+            actor,
+            pack_id,
+            body.chunk_id,
+            body.section,
+            body.document_id,
+            body.kind,
+            body.quote,
+        )
+    except AppError as exc:
+        return _json_error(exc)
+
+
+@router.patch("/packs/{pack_id}/items/{item_id}")
+def patch_pack_item(
+    pack_id: int,
+    item_id: int,
+    body: PackItemPatch,
+    request: Request,
+    actor: dict = Depends(current_actor),
+):
+    try:
+        return update_pack_item(
+            settings_of(request),
+            actor,
+            pack_id,
+            item_id,
+            body.model_dump(exclude_unset=True),
+        )
     except AppError as exc:
         return _json_error(exc)
 

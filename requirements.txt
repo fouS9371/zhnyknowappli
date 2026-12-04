@@ -5,4 +5,6 @@ pymupdf==1.25.1
 bcrypt==4.2.1
 pywebview==5.4
 httpx==0.28.1
+# bge-m3 的权重用 torch.load，需要 torch 2.6 或更新。本机是 CUDA 12.4 的 torch。
+sentence-transformers==3.4.1
 pytest==8.3.4

@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import PRODUCT
 from app.api import router
 from app.config import Settings, load_settings
 from app.db import migrate
@@ -44,7 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if thread is not None:
             thread.join(timeout=2)
 
-    app = FastAPI(title="智慧农业文献库", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=PRODUCT, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.include_router(router)
 

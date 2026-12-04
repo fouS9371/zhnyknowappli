@@ -7,6 +7,7 @@ import re
 
 from app.config import Settings
 from app.db import connect, transaction
+from app.embeddings import ALLOWED, MODEL
 from app.errors import forbidden, invalid
 
 _BASE = re.compile(r"https?://\S+")
@@ -104,3 +105,25 @@ def save_preferences(settings: Settings, actor: dict, fields: dict) -> dict:
                 (key, value),
             )
     return read_preferences(settings, actor)
+
+
+def embedding_choice(settings: Settings) -> str:
+    stored = _stored(settings).get("embedding_model", "").strip()
+    if stored in ALLOWED:
+        return stored
+    if settings.embedding_model in ALLOWED:
+        return settings.embedding_model
+    return MODEL
+
+
+def save_embedding_model(settings: Settings, model: str) -> None:
+    if model not in ALLOWED:
+        raise invalid("这个嵌入模型还不能使用")
+    with transaction(settings) as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value) VALUES ('embedding_model', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (model,),
+        )

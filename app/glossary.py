@@ -1,53 +1,16 @@
-"""把中文提问里的领域说法对应到这批英文论文常用词。
+"""提问按原句检索。
 
-这是在换上多语言嵌入模型之前的检索桥。只补充文献里会出现的英文词，不改写原文。
+这里不再内置某一学科的中英词表。跨语言相近交给嵌入模型。
 """
 
 from __future__ import annotations
 
-# 较长的说法放前面，避免「猪」先吃掉「猪只」。
-_PAIRS: list[tuple[str, str]] = [
-    ("精准畜牧", "precision livestock"),
-    ("温室气体", "greenhouse gas"),
-    ("机器学习", "machine learning"),
-    ("可穿戴", "wearable"),
-    ("活动量", "activity"),
-    ("呼吸道", "respiratory"),
-    ("物联网", "iot sensor"),
-    ("传感器", "sensor"),
-    ("猪只", "swine"),
-    ("生猪", "swine"),
-    ("奶牛", "dairy cow"),
-    ("项圈", "collar"),
-    ("摄像头", "camera"),
-    ("异常", "anomaly"),
-    ("监测", "monitoring"),
-    ("行为", "behavior"),
-    ("活动", "activity"),
-    ("健康", "health"),
-    ("疫病", "disease"),
-    ("疾病", "disease"),
-    ("福利", "welfare"),
-    ("视觉", "vision"),
-    ("跟踪", "tracking"),
-    ("发热", "fever"),
-    ("发烧", "fever"),
-    ("咳嗽", "cough"),
-    ("声音", "sound"),
-    ("叫声", "vocalization"),
-    ("综述", "review"),
-    ("诊断", "diagnosis"),
-    ("养殖", "farm"),
-    ("牧场", "farm"),
-    ("特征", "feature"),
-    ("猪", "pig"),
-    ("牛", "cattle"),
-]
+_PAIRS: list[tuple[str, str]] = []
 
 
 def expand_query(query: str) -> tuple[str, list[str]]:
     cleaned = query.strip()
-    if not cleaned:
+    if not cleaned or not _PAIRS:
         return cleaned, []
     occupied = [False] * len(cleaned)
     terms: list[str] = []
